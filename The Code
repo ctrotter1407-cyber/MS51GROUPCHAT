@@ -1,0 +1,683 @@
+import { useState, useEffect, useRef } from “react”;
+
+// ── ALLOWLIST ─────────────────────────────────────────────
+const KNOWN_NAMES = {
+“6463230020”:“Luca”,“7186449681”:“Eli Goshin”,“3479770559”:“Eli Goshin”,
+“3475198997”:“Athena Gikas”,“9173124290”:“Beckett”,“3474967923”:“Chili Cayten”,
+};
+const ALLOWED_PHONES = new Set([
+“6463230020”,“7186449681”,“3479770559”,“3475198997”,“9173124290”,“3474967923”,
+“9145012750”,“9295497106”,“9176482575”,“9296397535”,“9174941193”,“6109373619”,
+“7182192382”,“9172027041”,“9172825586”,“6466762855”,“6462710850”,“3477607526”,
+“9174502053”,“7185737256”,“9392004440”,“4132302974”,“9295876344”,“3473080508”,
+“9296176743”,
+]);
+const ALLOWED_EMAILS = new Set([
+“saffron.b.rowe@gmail.com”,“elle.aviv@icloud.com”,“martin.gardi@icloud.com”,
+“louisd-m2014@gmail.com”,“felicitydubov@icloud.com”,“aspatzburger@icloud.com”,
+“turtleboy1307@icloud.com”,“turtleboy1307@gmail.com”,
+]);
+
+const ADMIN_PIN       = “564564”;
+const AUTO_VERDICT_MS = 20 * 60 * 1000; // 20 minutes
+
+function normalize(raw) {
+const t = (raw||””).trim();
+if (t.includes(”@”)) return t.toLowerCase();
+return t.replace(/\D/g,””).slice(-10);
+}
+function isAllowed(raw) {
+const n = normalize(raw);
+return n.includes(”@”) ? ALLOWED_EMAILS.has(n) : ALLOWED_PHONES.has(n);
+}
+function genId() { return Math.random().toString(36).slice(2,9); }
+
+// ── STORAGE HELPERS ───────────────────────────────────────
+async function loadShared(key) {
+try { const r = await window.storage.get(key,true); return r ? JSON.parse(r.value) : null; }
+catch { return null; }
+}
+async function saveShared(key, data) {
+try { await window.storage.set(key, JSON.stringify(data), true); } catch {}
+}
+
+// ── PIN PAD ───────────────────────────────────────────────
+function PinPad({ value, onChange, maxLen=4 }) {
+return (
+<div>
+<div style={{display:“flex”,gap:“12px”,justifyContent:“center”,marginBottom:“18px”}}>
+{Array.from({length:maxLen}).map((_,i)=>(
+<div key={i} style={{
+width: maxLen>4 ? “14px”:“18px”, height: maxLen>4 ? “14px”:“18px”,
+borderRadius:“50%”, border:“2.5px solid #f0b429”,
+background: i<value.length ? “#f0b429”:“transparent”, transition:“background 0.12s”,
+}}/>
+))}
+</div>
+<div style={{display:“grid”,gridTemplateColumns:“repeat(3,1fr)”,gap:“8px”}}>
+{[1,2,3,4,5,6,7,8,9,””,0,“⌫”].map((k,i)=>(
+<button key={i} onClick={()=>{
+if(k===””) return;
+if(k===“⌫”){onChange(value.slice(0,-1));return;}
+if(value.length<maxLen) onChange(value+k);
+}} style={{
+padding:“15px”,borderRadius:“10px”,border:“1.5px solid #1e3347”,
+background:k===””?“transparent”:”#0f1923”,color:”#e8edf2”,
+fontSize:“1.2rem”,fontWeight:800,cursor:k===””?“default”:“pointer”,
+fontFamily:”‘Nunito’,sans-serif”,opacity:k===””?0:1,
+}}>{k}</button>
+))}
+</div>
+</div>
+);
+}
+
+// ── TIME HELPER ───────────────────────────────────────────
+function timeAgo(ms) {
+const diff = Date.now() - ms;
+const m = Math.floor(diff/60000);
+if (m<1) return “just now”;
+if (m<60) return `${m}m ago`;
+return `${Math.floor(m/60)}h ago`;
+}
+function timeLeft(ms) {
+const remaining = AUTO_VERDICT_MS - (Date.now()-ms);
+if (remaining<=0) return “auto-verdict soon”;
+const m = Math.ceil(remaining/60000);
+return `AI judge in ${m}m`;
+}
+
+// ══════════════════════════════════════════════════════════
+export default function FriendCourt() {
+const [appLoading, setAppLoading] = useState(true);
+const [screen, setScreen]         = useState(“welcome”);
+const [rawInput, setRawInput]     = useState(””);
+const [identity, setIdentity]     = useState(null);
+const [setupName, setSetupName]   = useState(””);
+const [pinInput, setPinInput]     = useState(””);
+const [error, setError]           = useState(””);
+const [users, setUsers]           = useState({});
+const [cases, setCases]           = useState([]);
+const [activeCaseId, setActiveCaseId] = useState(null);
+const [accusedInput, setAccusedInput] = useState(””);
+const [crimeInput, setCrimeInput] = useState(””);
+const [voteStep, setVoteStep]     = useState(null);
+const [pendingVote, setPendingVote] = useState(null);
+const [votePin, setVotePin]       = useState(””);
+const [voteError, setVoteError]   = useState(””);
+const [verdictLoading, setVerdictLoading] = useState(false);
+const [showAdminPin, setShowAdminPin] = useState(false);
+const [adminPin, setAdminPin]     = useState(””);
+const [adminError, setAdminError] = useState(””);
+const [adminMode, setAdminMode]   = useState(false);
+const [adminCaseId, setAdminCaseId] = useState(null);
+const [adminRuling, setAdminRuling] = useState(””);
+const [adminVerdict, setAdminVerdict] = useState(null);
+
+const saving     = useRef(false);
+const processing = useRef(new Set());
+
+const currentUser = identity ? users[identity] : null;
+const activeCase  = cases.find(c=>c.id===activeCaseId)||null;
+const adminCase   = cases.find(c=>c.id===adminCaseId)||null;
+
+// ── CSS ────────────────────────────────────────────────
+useEffect(()=>{
+const s=document.createElement(“style”);
+s.textContent=`@import url('https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Nunito:wght@400;600;700;800;900&display=swap'); *{box-sizing:border-box;margin:0;padding:0;}body{background:#0f1923;} @keyframes fu{from{opacity:0;transform:translateY(16px)}to{opacity:1;transform:translateY(0)}} @keyframes pop{0%{transform:scale(0.75);opacity:0}70%{transform:scale(1.04)}100%{transform:scale(1);opacity:1}} @keyframes spin{to{transform:rotate(360deg)}} .fu{animation:fu 0.35s ease both;}.pop{animation:pop 0.45s cubic-bezier(.34,1.56,.64,1) both;}`;
+document.head.appendChild(s);
+return ()=>document.head.removeChild(s);
+},[]);
+
+// ── LOAD FROM STORAGE ──────────────────────────────────
+useEffect(()=>{
+(async()=>{
+const [c,u] = await Promise.all([loadShared(“fc_cases”),loadShared(“fc_users”)]);
+if(c) setCases(c);
+if(u) setUsers(u);
+setAppLoading(false);
+})();
+},[]);
+
+// ── SAVE CASES ─────────────────────────────────────────
+useEffect(()=>{
+if(appLoading || saving.current) return;
+saveShared(“fc_cases”, cases);
+},[cases, appLoading]);
+
+// ── SAVE USERS ─────────────────────────────────────────
+useEffect(()=>{
+if(appLoading) return;
+saveShared(“fc_users”, users);
+},[users, appLoading]);
+
+// ── SYNC + AUTO-VERDICT EVERY 30s ─────────────────────
+useEffect(()=>{
+if(appLoading) return;
+const t = setInterval(async()=>{
+saving.current=true;
+const remote = await loadShared(“fc_cases”);
+if(remote){
+setCases(remote);
+checkAutoVerdicts(remote);
+}
+saving.current=false;
+},30000);
+return ()=>clearInterval(t);
+},[appLoading]);
+
+// ── CHECK ON CASE CHANGES ─────────────────────────────
+useEffect(()=>{
+if(appLoading||cases.length===0) return;
+checkAutoVerdicts(cases);
+},[cases, appLoading]);
+
+// ── AUTO-VERDICT LOGIC ────────────────────────────────
+const checkAutoVerdicts = (casesData) => {
+const now = Date.now();
+for(const c of casesData){
+const hasVotes   = Object.keys(c.votes||{}).length>0;
+const isOld      = (now - c.filedAt) > AUTO_VERDICT_MS;
+const noVerdict  = !c.verdict;
+const notRunning = !processing.current.has(c.id);
+const notFlagged = !c.autoVerdictTriggered;
+if(hasVotes && isOld && noVerdict && notRunning && notFlagged){
+processing.current.add(c.id);
+const flagged = casesData.map(x=>x.id===c.id?{…x,autoVerdictTriggered:true}:x);
+saveShared(“fc_cases”, flagged);
+setCases(flagged);
+runAIJudge(c.id, c);
+break;
+}
+}
+};
+
+const runAIJudge = async (caseId, caseData) => {
+const g = Object.values(caseData.votes||{}).filter(v=>v===“guilty”).length;
+const n = Object.values(caseData.votes||{}).filter(v=>v===“not”).length;
+try {
+const res = await fetch(“https://api.anthropic.com/v1/messages”,{
+method:“POST”, headers:{“Content-Type”:“application/json”},
+body: JSON.stringify({
+model:“claude-sonnet-4-20250514”, max_tokens:300,
+messages:[{role:“user”,content:
+`You are Judge — the AI judge in Friend Court, a fun group chat game for kids. Accused: ${caseData.accused} Crime: "${caseData.crime}" Jury vote: ${g} GUILTY vs ${n} NOT GUILTY Pick one: KICK (removed from chat), BAN (2-day ban), FORGIVE (goes free). Respond ONLY with this JSON, nothing else: {"verdict":"KICK","ruling":"ORDER IN THE COURT! [2 funny sentences]. ⚖️ Court adjourned!"}`
+}],
+}),
+});
+const data = await res.json();
+const raw  = data.content?.map(b=>b.text||””).join(””)||””;
+const match = raw.match(/{[\s\S]*}/);
+if(!match) throw new Error(“no json”);
+const parsed = JSON.parse(match[0]);
+if(![“KICK”,“BAN”,“FORGIVE”].includes(parsed.verdict)) throw new Error(“bad verdict”);
+setCases(prev=>{
+const updated = prev.map(c=>c.id===caseId?{…c,verdict:parsed}:c);
+saveShared(“fc_cases”,updated);
+return updated;
+});
+} catch {
+// Reset flag so it can retry
+setCases(prev=>{
+const updated = prev.map(c=>c.id===caseId?{…c,autoVerdictTriggered:false}:c);
+saveShared(“fc_cases”,updated);
+return updated;
+});
+}
+processing.current.delete(caseId);
+};
+
+// ── COLORS / STYLES ───────────────────────────────────
+const C = {
+bg:”#0f1923”,card:”#162232”,border:”#1e3347”,
+gold:”#f0b429”,goldDk:”#b87800”,text:”#e8edf2”,muted:”#7a9ab5”,
+red:”#e53935”,green:”#43a047”,orange:”#f57c00”,
+};
+const VC = {KICK:C.red,BAN:C.orange,FORGIVE:C.green};
+const VL = {KICK:“🚫 KICKED”,BAN:“⏸️ 2-DAY BAN”,FORGIVE:“✅ FORGIVEN”};
+
+const W  = {minHeight:“100vh”,background:C.bg,fontFamily:”‘Nunito’,sans-serif”,color:C.text,display:“flex”,flexDirection:“column”,alignItems:“center”,padding:“20px 16px 80px”,position:“relative”};
+const K  = {background:C.card,border:`1.5px solid ${C.border}`,borderRadius:“16px”,padding:“24px 20px”,width:“100%”,maxWidth:“420px”};
+const I  = {width:“100%”,padding:“12px 15px”,borderRadius:“10px”,border:`1.5px solid ${C.border}`,background:”#0f1923”,color:C.text,fontSize:“1rem”,fontFamily:”‘Nunito’,sans-serif”,fontWeight:600,outline:“none”,marginBottom:“12px”};
+const B  = {width:“100%”,padding:“14px”,borderRadius:“10px”,border:“none”,cursor:“pointer”,fontSize:“1rem”,fontFamily:”‘Nunito’,sans-serif”,fontWeight:800};
+const GB = {background:`linear-gradient(135deg,${C.gold},${C.goldDk})`,color:”#1a0800”,boxShadow:`0 4px 18px ${C.gold}44`};
+const RB = {background:C.red,color:”#fff”};
+const GN = {background:C.green,color:”#fff”};
+const GH = {background:“transparent”,border:`1.5px solid ${C.border}`,color:C.muted};
+const LB = {display:“block”,color:C.muted,fontSize:“0.78rem”,fontWeight:700,letterSpacing:“1.5px”,marginBottom:“6px”};
+const ER = {color:”#ff7070”,fontWeight:700,fontSize:“0.9rem”,padding:“8px 12px”,background:”#ff000018”,borderRadius:“8px”,marginBottom:“10px”};
+
+const Logo = ()=>(
+<div style={{textAlign:“center”,marginBottom:“16px”}}>
+<div style={{fontSize:“2.8rem”,marginBottom:“2px”}}>⚖️</div>
+<div style={{fontFamily:”‘Bebas Neue’,sans-serif”,fontSize:“clamp(3rem,9vw,4.5rem)”,color:C.gold,letterSpacing:“4px”,textShadow:`0 0 40px ${C.gold}44`,lineHeight:1}}>FRIEND COURT</div>
+<div style={{color:C.muted,fontSize:“0.8rem”,fontWeight:700,letterSpacing:“3px”}}>MS 51 GC · Est. 2026</div>
+</div>
+);
+
+// Secret admin button — blends into background
+const AdminBtn = ()=>(
+<button onClick={()=>{setShowAdminPin(true);setAdminPin(””);setAdminError(””);}}
+style={{position:“fixed”,bottom:“16px”,right:“16px”,background:”#121e2b”,
+border:“1px solid #192533”,color:”#192533”,borderRadius:“50%”,
+width:“34px”,height:“34px”,fontSize:“0.9rem”,cursor:“pointer”,
+display:“flex”,alignItems:“center”,justifyContent:“center”,zIndex:100}}>⚙</button>
+);
+
+// ── LOADING ────────────────────────────────────────────
+if(appLoading) return (
+<div style={{…W,justifyContent:“center”,alignItems:“center”}}>
+<div style={{fontSize:“3rem”,marginBottom:“16px”}}>⚖️</div>
+<div style={{fontFamily:”‘Bebas Neue’,sans-serif”,fontSize:“2rem”,color:C.gold,letterSpacing:“3px”}}>LOADING COURT…</div>
+</div>
+);
+
+// ── ADMIN PIN SCREEN ───────────────────────────────────
+if(showAdminPin) return (
+<div style={{…W,justifyContent:“center”}}>
+<div style={{…K,maxWidth:“340px”}} className=“fu”>
+<div style={{fontFamily:”‘Bebas Neue’,sans-serif”,fontSize:“1.6rem”,color:C.muted,letterSpacing:“2px”,marginBottom:“6px”,textAlign:“center”}}>APP SETTINGS</div>
+<div style={{color:C.muted,fontSize:“0.85rem”,fontWeight:600,marginBottom:“20px”,textAlign:“center”}}>Enter PIN to continue</div>
+{adminError && <div style={ER}>{adminError}</div>}
+<PinPad value={adminPin} onChange={setAdminPin} maxLen={6}/>
+<div style={{height:“14px”}}/>
+<button style={{…B,…GB,marginBottom:“8px”}} onClick={()=>{
+if(adminPin===ADMIN_PIN){setAdminMode(true);setShowAdminPin(false);setAdminCaseId(null);setAdminVerdict(null);setAdminRuling(””);}
+else{setAdminError(“Incorrect.”);setAdminPin(””);}
+}}>Continue</button>
+<button style={{…B,…GH}} onClick={()=>{setShowAdminPin(false);setAdminPin(””);}}>← Cancel</button>
+</div>
+</div>
+);
+
+// ── ADMIN: RULING ON A CASE ────────────────────────────
+if(adminMode && adminCaseId && adminCase){
+const g = Object.values(adminCase.votes||{}).filter(v=>v===“guilty”).length;
+const n = Object.values(adminCase.votes||{}).filter(v=>v===“not”).length;
+const vc = adminVerdict ? VC[adminVerdict] : C.gold;
+const submitRuling = ()=>{
+if(!adminVerdict) return;
+const defaultRulings = {
+KICK:`ORDER IN THE COURT! After reviewing the evidence, ${adminCase.accused} is hereby KICKED from the group chat effective immediately. ⚖️ Court adjourned!`,
+BAN:`ORDER IN THE COURT! The jury has spoken — ${adminCase.accused} is sentenced to a 2-day ban from the group chat. ⚖️ Court adjourned!`,
+FORGIVE:`ORDER IN THE COURT! After careful deliberation, the charges against ${adminCase.accused} are dropped — you're free to go! ⚖️ Court adjourned!`,
+};
+const ruling = adminRuling.trim() || defaultRulings[adminVerdict];
+setCases(p=>p.map(c=>c.id===adminCaseId?{…c,verdict:{verdict:adminVerdict,ruling}}:c));
+setAdminCaseId(null); setAdminVerdict(null); setAdminRuling(””);
+};
+return (
+<div style={W}>
+<div style={{width:“100%”,maxWidth:“420px”}}>
+<div style={{display:“flex”,justifyContent:“space-between”,alignItems:“center”,marginBottom:“16px”}}>
+<button style={{background:“none”,border:“none”,color:C.muted,fontWeight:700,cursor:“pointer”,fontFamily:”‘Nunito’,sans-serif”}}
+onClick={()=>{setAdminCaseId(null);setAdminVerdict(null);setAdminRuling(””);}}>← Cases</button>
+<div style={{fontFamily:”‘Bebas Neue’,sans-serif”,color:C.gold,fontSize:“1.2rem”,letterSpacing:“2px”}}>⚖️ JUDGE PANEL</div>
+<button style={{background:“none”,border:“none”,color:C.muted,fontWeight:700,cursor:“pointer”,fontFamily:”‘Nunito’,sans-serif”}}
+onClick={()=>setAdminMode(false)}>Exit</button>
+</div>
+<div style={{…K,borderColor:adminVerdict?vc+“66”:C.border}} className=“fu”>
+<div style={{fontSize:“0.72rem”,color:C.muted,fontWeight:700,letterSpacing:“2px”,marginBottom:“4px”}}>THE PEOPLE vs.</div>
+<div style={{fontFamily:”‘Bebas Neue’,sans-serif”,fontSize:“2.2rem”,color:C.gold,marginBottom:“12px”}}>{adminCase.accused}</div>
+<div style={{background:”#0f1923”,borderRadius:“10px”,padding:“12px”,marginBottom:“12px”}}>
+<div style={{fontSize:“0.72rem”,color:C.muted,fontWeight:700,marginBottom:“3px”}}>CRIME:</div>
+<div style={{fontWeight:700}}>”{adminCase.crime}”</div>
+</div>
+<div style={{display:“flex”,gap:“10px”,marginBottom:“16px”}}>
+<div style={{flex:1,background:”#e5393520”,border:“1.5px solid #e5393545”,borderRadius:“10px”,padding:“10px”,textAlign:“center”}}>
+<div style={{fontFamily:”‘Bebas Neue’,sans-serif”,fontSize:“1.8rem”,color:C.red}}>{g}</div>
+<div style={{fontSize:“0.72rem”,fontWeight:700,color:C.red}}>GUILTY</div>
+</div>
+<div style={{flex:1,background:”#43a04720”,border:“1.5px solid #43a04745”,borderRadius:“10px”,padding:“10px”,textAlign:“center”}}>
+<div style={{fontFamily:”‘Bebas Neue’,sans-serif”,fontSize:“1.8rem”,color:C.green}}>{n}</div>
+<div style={{fontSize:“0.72rem”,fontWeight:700,color:C.green}}>NOT GUILTY</div>
+</div>
+</div>
+<div style={LB}>DELIVER YOUR RULING</div>
+<div style={{display:“flex”,gap:“8px”,marginBottom:“14px”}}>
+{[“KICK”,“BAN”,“FORGIVE”].map(v=>(
+<button key={v} onClick={()=>setAdminVerdict(v)} style={{
+flex:1,padding:“12px 4px”,borderRadius:“10px”,
+border:`2px solid ${adminVerdict===v?VC[v]:C.border}`,
+background:adminVerdict===v?VC[v]+“22”:“transparent”,
+color:adminVerdict===v?VC[v]:C.muted,
+fontFamily:”‘Bebas Neue’,sans-serif”,fontSize:“0.9rem”,letterSpacing:“1px”,cursor:“pointer”,
+}}>{VL[v]}</button>
+))}
+</div>
+<div style={LB}>CUSTOM RULING TEXT (optional)</div>
+<textarea style={{…I,minHeight:“80px”,resize:“vertical”,marginBottom:“14px”}}
+placeholder=“Leave blank to use default ruling…”
+value={adminRuling} onChange={e=>setAdminRuling(e.target.value)}/>
+<button style={{…B,background:adminVerdict?`linear-gradient(135deg,${vc},${C.goldDk})`:”#1a2535”,
+color:adminVerdict?”#1a0800”:C.muted,opacity:adminVerdict?1:0.4}}
+onClick={submitRuling} disabled={!adminVerdict}>🔨 DELIVER RULING</button>
+</div>
+</div>
+<AdminBtn/>
+</div>
+);
+}
+
+// ── ADMIN: CASE LIST ───────────────────────────────────
+if(adminMode){
+const open = cases.filter(c=>!c.verdict);
+const closed = cases.filter(c=>c.verdict);
+return (
+<div style={W}>
+<div style={{width:“100%”,maxWidth:“420px”}}>
+<div style={{display:“flex”,justifyContent:“space-between”,alignItems:“center”,marginBottom:“20px”}}>
+<div style={{fontFamily:”‘Bebas Neue’,sans-serif”,color:C.gold,fontSize:“1.8rem”,letterSpacing:“2px”}}>⚖️ JUDGE PANEL</div>
+<button style={{background:“none”,border:“none”,color:C.muted,fontWeight:700,cursor:“pointer”,fontFamily:”‘Nunito’,sans-serif”}}
+onClick={()=>setAdminMode(false)}>Exit</button>
+</div>
+{open.length===0 ? (
+<div style={{textAlign:“center”,color:C.muted,padding:“32px 0”,fontWeight:700}}>
+<div style={{fontSize:“2.5rem”,marginBottom:“10px”}}>🏛️</div>No open cases.
+</div>
+) : open.map(c=>{
+const g=Object.values(c.votes||{}).filter(v=>v===“guilty”).length;
+const n=Object.values(c.votes||{}).filter(v=>v===“not”).length;
+const autoSoon = !c.autoVerdictTriggered && (Date.now()-c.filedAt)>(AUTO_VERDICT_MS*0.75);
+return (
+<div key={c.id} style={{…K,marginBottom:“12px”}}>
+<div style={{display:“flex”,justifyContent:“space-between”,alignItems:“flex-start”,marginBottom:“6px”}}>
+<div style={{fontWeight:800,color:C.gold}}>vs. {c.accused}</div>
+<div style={{fontSize:“0.75rem”,fontWeight:700,color:autoSoon?C.orange:C.muted}}>{timeLeft(c.filedAt)}</div>
+</div>
+<div style={{fontWeight:600,marginBottom:“10px”}}>”{c.crime}”</div>
+<div style={{display:“flex”,justifyContent:“space-between”,alignItems:“center”}}>
+<div style={{fontSize:“0.82rem”,fontWeight:700}}>
+<span style={{color:C.red}}>😤 {g}</span>
+<span style={{color:C.muted,margin:“0 6px”}}>·</span>
+<span style={{color:C.green}}>😇 {n}</span>
+</div>
+<button style={{…B,…GB,width:“auto”,padding:“8px 16px”,fontSize:“0.85rem”}}
+onClick={()=>{setAdminCaseId(c.id);setAdminVerdict(null);setAdminRuling(””);}}>
+🔨 Rule
+</button>
+</div>
+</div>
+);
+})}
+{closed.length>0 && <>
+<div style={{color:C.muted,fontSize:“0.78rem”,fontWeight:700,letterSpacing:“2px”,margin:“20px 0 10px”}}>CLOSED CASES</div>
+{closed.map(c=>(
+<div key={c.id} style={{…K,marginBottom:“10px”,borderColor:VC[c.verdict.verdict]+“44”}}>
+<div style={{display:“flex”,justifyContent:“space-between”,marginBottom:“4px”}}>
+<div style={{fontWeight:800,color:C.gold,fontSize:“0.9rem”}}>vs. {c.accused}</div>
+<div style={{fontSize:“0.78rem”,fontWeight:700,color:VC[c.verdict.verdict]}}>{VL[c.verdict.verdict]}</div>
+</div>
+<div style={{fontWeight:600,fontSize:“0.88rem”,color:C.muted}}>”{c.crime}”</div>
+</div>
+))}
+</>}
+</div>
+<AdminBtn/>
+</div>
+);
+}
+
+// ══════════════════════════════════════════════════════════
+// WELCOME
+// ══════════════════════════════════════════════════════════
+if(screen===“welcome”) return (
+<div style={W}>
+<Logo/>
+<div style={K} className="fu">
+<div style={{fontFamily:”‘Bebas Neue’,sans-serif”,fontSize:“1.8rem”,color:C.gold,letterSpacing:“2px”,marginBottom:“12px”}}>ENTER THE COURT</div>
+<div style={{color:C.muted,fontSize:“0.9rem”,fontWeight:600,marginBottom:“16px”}}>Your phone number or email address</div>
+{error && <div style={ER}>{error}</div>}
+<label style={LB}>PHONE OR EMAIL</label>
+<input style={I} placeholder=”(917) 555-0000 or you@icloud.com” value={rawInput}
+onChange={e=>setRawInput(e.target.value)}
+onKeyDown={e=>{if(e.key===“Enter”) doLogin();}}/>
+<button style={{...B,...GB}} onClick={doLogin}>🔑 REQUEST ENTRY</button>
+</div>
+<AdminBtn/>
+</div>
+);
+
+function doLogin(){
+setError(””);
+if(!rawInput.trim()){setError(“Enter your number or email”);return;}
+if(!isAllowed(rawInput)){setError(“🚫 You’re not in MS 51 GC!”);return;}
+const id=normalize(rawInput);
+setIdentity(id);
+if(users[id]){setPinInput(””);setScreen(“pin”);}
+else{setSetupName(KNOWN_NAMES[id]||””);setPinInput(””);setScreen(“setup”);}
+}
+
+// ══════════════════════════════════════════════════════════
+// SETUP
+// ══════════════════════════════════════════════════════════
+if(screen===“setup”) return (
+<div style={W}>
+<Logo/>
+<div style={K} className="fu">
+<div style={{fontFamily:”‘Bebas Neue’,sans-serif”,fontSize:“1.8rem”,color:C.gold,letterSpacing:“2px”,marginBottom:“10px”}}>NEW JUROR</div>
+<div style={{color:C.muted,fontSize:“0.9rem”,fontWeight:600,marginBottom:“18px”}}>You’re in! Set your name and a 4-digit PIN.</div>
+{error && <div style={ER}>{error}</div>}
+<label style={LB}>YOUR NAME</label>
+<input style={I} placeholder=“Your name” value={setupName} onChange={e=>setSetupName(e.target.value)}/>
+<label style={{…LB,marginBottom:“14px”}}>CREATE A 4-DIGIT PIN</label>
+<PinPad value={pinInput} onChange={setPinInput}/>
+<div style={{height:“14px”}}/>
+<button style={{…B,…GB}} onClick={()=>{
+setError(””);
+if(!setupName.trim()){setError(“What’s your name?”);return;}
+if(!/^\d{4}$/.test(pinInput)){setError(“PIN must be 4 digits”);return;}
+setUsers(p=>({…p,[identity]:{name:setupName.trim(),pin:pinInput}}));
+setScreen(“home”);setError(””);
+}}>✅ JOIN THE COURT</button>
+</div>
+<AdminBtn/>
+</div>
+);
+
+// ══════════════════════════════════════════════════════════
+// PIN LOGIN
+// ══════════════════════════════════════════════════════════
+if(screen===“pin”) return (
+<div style={W}>
+<Logo/>
+<div style={K} className="fu">
+<div style={{fontFamily:”‘Bebas Neue’,sans-serif”,fontSize:“1.8rem”,color:C.gold,letterSpacing:“2px”,marginBottom:“10px”}}>WELCOME BACK</div>
+<div style={{color:C.muted,fontSize:“0.9rem”,fontWeight:600,marginBottom:“20px”}}>Enter your 4-digit PIN</div>
+{error && <div style={ER}>{error}</div>}
+<PinPad value={pinInput} onChange={setPinInput}/>
+<div style={{height:“14px”}}/>
+<button style={{…B,…GB,marginBottom:“8px”}} onClick={()=>{
+setError(””);
+if(users[identity]?.pin!==pinInput){setError(“Wrong PIN!”);setPinInput(””);return;}
+setScreen(“home”);
+}}>🔓 ENTER</button>
+<button style={{…B,…GH}} onClick={()=>{setScreen(“welcome”);setIdentity(null);setRawInput(””);setPinInput(””);}}>← Back</button>
+</div>
+<AdminBtn/>
+</div>
+);
+
+// ══════════════════════════════════════════════════════════
+// HOME
+// ══════════════════════════════════════════════════════════
+if(screen===“home”) return (
+<div style={W}>
+<Logo/>
+<div style={{width:“100%”,maxWidth:“420px”}}>
+<div style={{display:“flex”,justifyContent:“space-between”,alignItems:“center”,marginBottom:“14px”}}>
+<div style={{fontWeight:800,color:C.gold}}>👤 {currentUser?.name}</div>
+<button style={{background:“none”,border:“none”,color:C.muted,fontWeight:700,cursor:“pointer”,fontFamily:”‘Nunito’,sans-serif”,fontSize:“0.85rem”}}
+onClick={()=>{setIdentity(null);setScreen(“welcome”);setRawInput(””);}}>Sign out</button>
+</div>
+<button style={{…B,…GB,marginBottom:“20px”}} onClick={()=>setScreen(“file”)}>⚖️ FILE NEW CASE</button>
+{cases.length===0 ? (
+<div style={{textAlign:“center”,color:C.muted,padding:“48px 0”,fontWeight:700}}>
+<div style={{fontSize:“3rem”,marginBottom:“12px”}}>🏛️</div>
+No cases yet — file the first one!
+</div>
+) : cases.map(c=>{
+const g=Object.values(c.votes||{}).filter(v=>v===“guilty”).length;
+const n=Object.values(c.votes||{}).filter(v=>v===“not”).length;
+const vc=c.verdict?VC[c.verdict.verdict]:null;
+return (
+<div key={c.id} style={{…K,marginBottom:“12px”,cursor:“pointer”,borderColor:vc?vc+“66”:C.border}}
+onClick={()=>{setActiveCaseId(c.id);setVoteStep(null);setScreen(“case”);}}>
+<div style={{display:“flex”,justifyContent:“space-between”,alignItems:“flex-start”,marginBottom:“6px”}}>
+<div style={{fontWeight:800,color:C.gold}}>vs. {c.accused}</div>
+<div style={{fontSize:“0.78rem”,fontWeight:700,padding:“4px 10px”,borderRadius:“20px”,
+background:vc?vc+“22”:”#f0b42922”,color:vc||C.gold}}>
+{c.verdict?VL[c.verdict.verdict]:“⏳ VOTING”}
+</div>
+</div>
+<div style={{fontWeight:600,marginBottom:“8px”}}>”{c.crime}”</div>
+<div style={{display:“flex”,justifyContent:“space-between”,fontSize:“0.82rem”,fontWeight:700}}>
+<span><span style={{color:C.red}}>😤 {g}</span> <span style={{color:C.muted,margin:“0 4px”}}>·</span> <span style={{color:C.green}}>😇 {n}</span></span>
+<span style={{color:C.muted}}>{timeAgo(c.filedAt)}</span>
+</div>
+</div>
+);
+})}
+</div>
+<AdminBtn/>
+</div>
+);
+
+// ══════════════════════════════════════════════════════════
+// FILE CASE
+// ══════════════════════════════════════════════════════════
+if(screen===“file”) return (
+<div style={W}>
+<Logo/>
+<div style={K} className="fu">
+<div style={{fontFamily:”‘Bebas Neue’,sans-serif”,fontSize:“1.8rem”,color:C.gold,letterSpacing:“2px”,marginBottom:“14px”}}>📋 FILE A CASE</div>
+<label style={LB}>WHO IS ACCUSED?</label>
+<input style={I} placeholder=“Their name…” value={accusedInput} onChange={e=>setAccusedInput(e.target.value)}/>
+<label style={LB}>THE CRIME</label>
+<textarea style={{…I,minHeight:“100px”,resize:“vertical”}} placeholder=“What did they do…” value={crimeInput} onChange={e=>setCrimeInput(e.target.value)}/>
+<button style={{…B,…GB,marginBottom:“8px”,opacity:crimeInput.trim()?1:0.5}}
+onClick={()=>{
+if(!crimeInput.trim()) return;
+const c={id:genId(),crime:crimeInput.trim(),accused:accusedInput.trim()||“Unknown”,
+filedBy:identity,filedAt:Date.now(),votes:{},verdict:null,autoVerdictTriggered:false};
+setCases(p=>[c,…p]);
+setCrimeInput(””);setAccusedInput(””);
+setActiveCaseId(c.id);setVoteStep(null);setScreen(“case”);
+}} disabled={!crimeInput.trim()}>📣 BRING TO COURT</button>
+<button style={{…B,…GH}} onClick={()=>setScreen(“home”)}>← Cancel</button>
+</div>
+<AdminBtn/>
+</div>
+);
+
+// ══════════════════════════════════════════════════════════
+// CASE
+// ══════════════════════════════════════════════════════════
+if(screen===“case” && activeCase){
+const g=Object.values(activeCase.votes||{}).filter(v=>v===“guilty”).length;
+const n=Object.values(activeCase.votes||{}).filter(v=>v===“not”).length;
+const myVote   = activeCase.votes[identity];
+const hasVoted = !!myVote;
+const hasVerdict = !!activeCase.verdict;
+const total    = g+n;
+const vc       = hasVerdict ? VC[activeCase.verdict.verdict] : C.gold;
+const waiting  = activeCase.autoVerdictTriggered && !hasVerdict;
+
+```
+return (
+  <div style={W}>
+    <Logo/>
+    <div style={{width:"100%",maxWidth:"420px"}}>
+      <button style={{background:"none",border:"none",color:C.muted,fontWeight:700,cursor:"pointer",fontFamily:"'Nunito',sans-serif",marginBottom:"12px"}}
+        onClick={()=>{setScreen("home");setVoteStep(null);}}>← All Cases</button>
+
+      <div style={{...K,borderColor:hasVerdict?vc+"66":C.border}} className="fu">
+        <div style={{fontSize:"0.72rem",color:C.muted,fontWeight:700,letterSpacing:"2px",marginBottom:"4px"}}>THE PEOPLE vs.</div>
+        <div style={{fontFamily:"'Bebas Neue',sans-serif",fontSize:"2.4rem",color:C.gold,marginBottom:"14px"}}>{activeCase.accused}</div>
+
+        <div style={{background:"#0f1923",borderRadius:"10px",padding:"14px",marginBottom:"16px"}}>
+          <div style={{fontSize:"0.72rem",color:C.muted,fontWeight:700,marginBottom:"4px"}}>CRIME:</div>
+          <div style={{fontWeight:700}}>"{activeCase.crime}"</div>
+        </div>
+
+        <div style={{display:"flex",gap:"10px",marginBottom:"16px"}}>
+          <div style={{flex:1,background:"#e5393520",border:"1.5px solid #e5393545",borderRadius:"10px",padding:"12px",textAlign:"center"}}>
+            <div style={{fontFamily:"'Bebas Neue',sans-serif",fontSize:"2rem",color:C.red}}>{g}</div>
+            <div style={{fontSize:"0.72rem",fontWeight:700,color:C.red}}>GUILTY 😤</div>
+          </div>
+          <div style={{flex:1,background:"#43a04720",border:"1.5px solid #43a04745",borderRadius:"10px",padding:"12px",textAlign:"center"}}>
+            <div style={{fontFamily:"'Bebas Neue',sans-serif",fontSize:"2rem",color:C.green}}>{n}</div>
+            <div style={{fontSize:"0.72rem",fontWeight:700,color:C.green}}>NOT GUILTY 😇</div>
+          </div>
+        </div>
+
+        {hasVoted && !hasVerdict && (
+          <div style={{textAlign:"center",background:"#f0b42915",borderRadius:"8px",padding:"10px",marginBottom:"12px",fontWeight:800,color:C.gold,fontSize:"0.9rem"}}>
+            ✅ You voted: {myVote==="guilty"?"GUILTY 😤":"NOT GUILTY 😇"}
+          </div>
+        )}
+
+        {/* Waiting for AI */}
+        {waiting && (
+          <div style={{textAlign:"center",background:"#f0b42912",borderRadius:"10px",padding:"16px",marginBottom:"12px"}}>
+            <div style={{fontSize:"1.8rem",marginBottom:"6px"}}>⏳</div>
+            <div style={{fontWeight:700,color:C.gold}}>Judge is deliberating...</div>
+            <div style={{color:C.muted,fontSize:"0.85rem",fontWeight:600,marginTop:"4px"}}>Verdict coming soon</div>
+          </div>
+        )}
+
+        {/* Verdict */}
+        {hasVerdict && (
+          <div className="pop" style={{background:`${vc}18`,border:`2px solid ${vc}55`,borderRadius:"14px",padding:"20px",textAlign:"center"}}>
+            <div style={{fontFamily:"'Bebas Neue',sans-serif",fontSize:"0.82rem",color:vc,letterSpacing:"2px",marginBottom:"6px"}}>JUDGE RULES:</div>
+            <div style={{fontFamily:"'Bebas Neue',sans-serif",fontSize:"2.8rem",color:vc,marginBottom:"10px"}}>{VL[activeCase.verdict.verdict]}</div>
+            <div style={{fontWeight:600,color:C.text,lineHeight:1.65,fontSize:"0.95rem"}}>{activeCase.verdict.ruling}</div>
+          </div>
+        )}
+
+        {/* Voting */}
+        {!hasVerdict && !waiting && <>
+          {!hasVoted && voteStep===null && (
+            <div style={{display:"flex",gap:"10px",marginBottom:"12px"}}>
+              <button style={{...B,...RB,flex:1}} onClick={()=>{setPendingVote("guilty");setVotePin("");setVoteError("");setVoteStep("confirm");}}>😤 GUILTY</button>
+              <button style={{...B,...GN,flex:1}} onClick={()=>{setPendingVote("not");setVotePin("");setVoteError("");setVoteStep("confirm");}}>😇 NOT GUILTY</button>
+            </div>
+          )}
+
+          {voteStep==="confirm" && (
+            <div style={{background:"#0f1923",borderRadius:"12px",padding:"16px",marginBottom:"12px"}}>
+              <div style={{textAlign:"center",fontWeight:800,color:C.gold,marginBottom:"14px"}}>
+                Confirm: {pendingVote==="guilty"?"GUILTY 😤":"NOT GUILTY 😇"}
+              </div>
+              <div style={{textAlign:"center",color:C.muted,fontSize:"0.82rem",fontWeight:700,letterSpacing:"1px",marginBottom:"14px"}}>ENTER YOUR PIN</div>
+              {voteError && <div style={ER}>{voteError}</div>}
+              <PinPad value={votePin} onChange={setVotePin}/>
+              <div style={{height:"12px"}}/>
+              <div style={{display:"flex",gap:"8px"}}>
+                <button style={{...B,...GB,flex:1}} onClick={()=>{
+                  if(users[identity]?.pin!==votePin){setVoteError("Wrong PIN!");setVotePin("");return;}
+                  setCases(p=>p.map(c=>c.id===activeCaseId?{...c,votes:{...c.votes,[identity]:pendingVote}}:c));
+                  setVoteStep(null);setVotePin("");setVoteError("");
+                }}>✅ LOCK IT IN</button>
+                <button style={{...B,...GH,flex:1}} onClick={()=>{setVoteStep(null);setVotePin("");}}>Cancel</button>
+              </div>
+            </div>
+          )}
+
+          {total>0 && voteStep===null && !hasVoted && (
+            <div style={{color:C.muted,fontSize:"0.82rem",fontWeight:700,textAlign:"center",padding:"10px 0"}}>
+              {timeLeft(activeCase.filedAt)}
+            </div>
+          )}
+        </>}
+      </div>
+    </div>
+    <AdminBtn/>
+  </div>
+);
+```
+
+}
+
+return null;
+}
